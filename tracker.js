@@ -57,22 +57,31 @@ function associate(samples,anchors,A){
 // beyond the source only when necessary to retain the full detected body.
 function buildCrops(raw,W,H,ratio,mode,space,smooth,protect=true){
  if(!raw.length)return [];let r=ratio,base=Math.min(H,W/r),pad=1+space/100,s=smooth/100;
- let a=raw.map((b,i)=>{let p=raw[Math.max(i-1,0)],n=raw[Math.min(i+1,raw.length-1)],dt=Math.max(.05,n.t-p.t);let vx=(cx(n)-cx(p))*W/dt,vy=(cy(n)-cy(p))*H/dt;let guardX=b.w*W*(pad-1)/2+Math.min(H*.12,Math.abs(vx)*.09),guardY=b.h*H*(pad-1)/2+Math.min(H*.08,Math.abs(vy)*.07);let l=clamp((b.x-b.w/2)*W-guardX,0,W),rr=clamp((b.x+b.w/2)*W+guardX,0,W),top=clamp((b.y-b.h/2)*H-guardY,0,H),bot=clamp((b.y+b.h/2)*H+guardY,0,H);let h=Math.max((rr-l)/r,bot-top,base*(mode==='dynamic'?.56:.80));if(b.uncertain)h=Math.max(h,base);return {t:b.t,x:(l+rr)/2,y:(top+bot)/2,l,rr,top,bot,h,uncertain:b.uncertain};});
+ let a=raw.map((b,i)=>{let p=raw[Math.max(i-1,0)],n=raw[Math.min(i+1,raw.length-1)],dt=Math.max(.05,n.t-p.t);let vx=(cx(n)-cx(p))*W/dt,vy=(cy(n)-cy(p))*H/dt;let guardX=b.w*W*(pad-1)/2+Math.min(H*.12,Math.abs(vx)*.09),guardY=b.h*H*(pad-1)/2+Math.min(H*.08,Math.abs(vy)*.07);let l=clamp((b.x-b.w/2)*W-guardX,0,W),rr=clamp((b.x+b.w/2)*W+guardX,0,W),top=clamp((b.y-b.h/2)*H-guardY,0,H),bot=clamp((b.y+b.h/2)*H+guardY,0,H);let h=Math.max((rr-l)/r,bot-top,base*(mode==='dynamic'?.46:.52));if(b.uncertain)h=Math.max(h,base);return {t:b.t,x:(l+rr)/2,y:(top+bot)/2,l,rr,top,bot,h,uncertain:b.uncertain};});
  let maxH=protect?Math.max(H,W/r):base; // allow padding to cover a pose too wide for a vertical crop
- let window=.12+s*(mode==='dynamic'?.33:.74);
+ let window=.16+s*(mode==='dynamic'?.40:1.06);
  function avg(i,k){let sum=0,wt=0;for(let j=i;j>=0&&a[i].t-a[j].t<=window;j--){let w=Math.exp(-.5*((a[j].t-a[i].t)/(window*.40))**2);sum+=a[j][k]*w;wt+=w;}for(let j=i+1;j<a.length&&a[j].t-a[i].t<=window;j++){let w=Math.exp(-.5*((a[j].t-a[i].t)/(window*.40))**2);sum+=a[j][k]*w;wt+=w;}return sum/wt;}
  let fixed=mode==='fixed'?{l:Math.min(...a.map(p=>p.l)),rr:Math.max(...a.map(p=>p.rr)),top:Math.min(...a.map(p=>p.top)),bot:Math.max(...a.map(p=>p.bot))}:null;
  let fixedH=fixed?Math.max(...a.map(p=>p.h),(fixed.rr-fixed.l)/r,fixed.bot-fixed.top):0;
  let out=a.map((p,i)=>{let q=fixed||p;let h=Math.max(p.h,avg(i,'h')),x=fixed?(q.l+q.rr)/2:avg(i,'x'),y=fixed?(q.top+q.bot)/2:avg(i,'y');
   if(fixed)h=fixedH;else{ // anticipate large movements and release zoom slowly
-   for(let j=i;j>=0&&p.t-a[j].t<.85;j--)h=Math.max(h,a[j].h-H*.32*(p.t-a[j].t));
-   for(let j=i+1;j<a.length&&a[j].t-p.t<.65;j++)h=Math.max(h,a[j].h-H*.42*(a[j].t-p.t));
+   for(let j=i;j>=0&&p.t-a[j].t<.85;j--)h=Math.max(h,a[j].h-H*.18*(p.t-a[j].t));
+   for(let j=i+1;j<a.length&&a[j].t-p.t<.65;j++)h=Math.max(h,a[j].h-H*.24*(a[j].t-p.t));
   }
   h=clamp(h,base*.46,maxH);return {t:p.t,x,y,h,w:h*r};});
  function constrain(p,i){let q=fixed||a[i],w=p.w,h=p.h;let minX=q.rr-w/2,maxX=q.l+w/2,minY=q.bot-h/2,maxY=q.top+h/2;if(minX<=maxX)p.x=clamp(p.x,minX,maxX);else p.x=(q.rr+q.l)/2;if(minY<=maxY)p.y=clamp(p.y,minY,maxY);else p.y=(q.bot+q.top)/2;if(w<=W)p.x=clamp(p.x,w/2,W-w/2);else p.x=W/2;if(h<=H)p.y=clamp(p.y,h/2,H-h/2);else p.y=H/2;return p;}
  out=out.map(constrain);
- if(!fixed){ // suppress small jitter inside the safe region, both directions
-  for(let pass=0;pass<2;pass++){let dir=pass? -1:1;for(let i=pass?out.length-2:1;i>=0&&i<out.length;i+=dir){let p=out[i],last=out[i-dir],dt=Math.abs(p.t-last.t),f=1-Math.exp(-dt/(.07+s*.22));for(let k of ['x','y']){let delta=p[k]-last[k];p[k]=Math.abs(delta)<H*(.006+s*.012)?last[k]:mix(last[k],p[k],f);}constrain(p,i);}}
+ if(!fixed){
+  // Symmetric constrained smoothing: avoid causal lag and hard dead-zone stops.
+  // The required body envelope is projected after every iteration.
+  const rounds=mode==='dynamic'?3:7;
+  for(let pass=0;pass<rounds;pass++){
+   const prev=out.map(p=>({...p}));
+   out=out.map((p,i)=>{let a=prev[Math.max(0,i-1)],b=prev[Math.min(prev.length-1,i+1)];let u=(p.t-a.t)/Math.max(.0001,b.t-a.t);let f=.22+.26*s;
+    let q={...p};for(let k of ['x','y'])q[k]=mix(p[k],mix(a[k],b[k],u),f);
+    q.h=clamp(Math.max(p.h,mix(a.h,b.h,u)),base*.46,maxH);q.w=q.h*r;return constrain(q,i);
+   });
+  }
  }
  return out;
 }
