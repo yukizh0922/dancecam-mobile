@@ -16,8 +16,9 @@ const probeCanvas=document.createElement('canvas'), probeCtx=probeCanvas.getCont
 const tileCanvas=document.createElement('canvas'), tileCtx=tileCanvas.getContext('2d');
 let boxes = [], anchors = [], samples = [], raw = [], crops = [];
 let analysisFrequency=0, review=[], selected=[], aiReady=false, dirty=false, reviewCursor=-1, jumping=false, pendingPoints=new Set();
-const pixelCanvas=document.createElement("canvas"), pc=pixelCanvas.getContext("2d");
-let maskSamples=[], maskPrepared=false;
+const faceCanvas=document.createElement('canvas'), fc=faceCanvas.getContext('2d');
+const blurCanvas=document.createElement('canvas'), bc=blurCanvas.getContext('2d',{willReadFrequently:true});
+let faceModel=null,facePromise=null,maskTracks=[],maskSamples=[],maskPrepared=false;
 let busy = false, canceled = false, playing = '', manual = false;
 let ratio = '9:16', mode = 'follow', raf = 0, seekToken = 0;
 let audioCtx = null, mediaSource = null, speaker = null;
@@ -25,6 +26,7 @@ let W = 0, H = 0, D = 0;
 
 const OBJECT_MODEL='https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/latest/efficientdet_lite0.tflite';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const FACE_MODEL='https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
 const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 
 function say(s) { $('status').textContent = s; }
@@ -136,7 +138,7 @@ function updateAnchors() {
 }
 function invalidate(reset=false) {
   dirty=true;
-  if(reset||!anchors.length){raw=[];crops=[];review=[];selected=[];reviewCursor=-1;dirty=false;aiReady=false;maskSamples=[];maskPrepared=false;$('maskOthers').checked=false;maskStatus();pendingPoints.clear();}
+  if(reset||!anchors.length){raw=[];crops=[];review=[];selected=[];reviewCursor=-1;dirty=false;aiReady=false;maskSamples=[];maskTracks=[];maskPrepared=false;$('maskOthers').checked=false;maskStatus();pendingPoints.clear();}
   $('result').hidden=true;
   $('previewInfo').textContent = '锁定点有变化，请应用全部纠偏或重新追踪。';
   renderReview();
@@ -219,7 +221,8 @@ function manualPoints() {
 }
 
 function computeCrops(){
- if(!raw.length)return;let [rw,rh]=ratio.split(':').map(Number);crops=DanceTracker.buildCrops(raw,W,H,rw/rh,mode,Number($('space').value),Number($('smooth').value),$('protect').checked);
+ if(!raw.length)return;
+ if(maskPrepared){maskPrepared=false;maskTracks=[];maskSamples=[];$('maskOthers').checked=false;maskStatus('构图或轨迹已调整，请重新开启旁人脸部模糊。');} let [rw,rh]=ratio.split(':').map(Number);crops=DanceTracker.buildCrops(raw,W,H,rw/rh,mode,Number($('space').value),Number($('smooth').value),$('protect').checked);
  resizeOutput(false);drawOutput();sourceFrame();lockUI();$('previewInfo').textContent=`${ratio} · ${mode==='fixed'?'固定构图':mode==='dynamic'?'动态跟随':'丝滑跟随'} · ${crops.length} 个轨迹点。${review.length?'有 '+review.length+' 段需检查。':'请预览确认身份及手脚完整。'}`;
 }
 function resizeOutput(full) {
@@ -243,46 +246,68 @@ function boxToOutput(box, crop) {
   let dh = bh * O.height / crop.h;
   return { dx, dy, dw, dh };
 }
-function maskStatus(){
- const el=$('maskStatus');if(!el)return;
- el.textContent=maskPrepared?`已扫描 ${maskSamples.length} 帧，其中 ${maskSamples.filter(s=>!s.b.length).length} 帧未检出人物。辅助打码可能漏码，分享前请检查。`: '可在本地外观追踪完成后单独扫描旁人；首次需联网下载人物检测模型。不会重算主角轨迹。';
+// Face-only scanning is independent of the main subject tracker. No face recognition.
+async function loadFaceModel(){
+ if(faceModel)return faceModel;if(facePromise)return facePromise;
+ facePromise=(async()=>{const {FilesetResolver,FaceDetector}=await import(CDN+'/vision_bundle.mjs');const vision=await FilesetResolver.forVisionTasks(CDN+'/wasm');faceModel=await FaceDetector.createFromOptions(vision,{baseOptions:{modelAssetPath:FACE_MODEL,delegate:'CPU'},runningMode:'IMAGE',minDetectionConfidence:.40,minSuppressionThreshold:.35});return faceModel;})().catch(e=>{facePromise=null;throw e});return facePromise;
 }
-async function scanMasks(){
- if(busy||dirty||!raw.length)return;
- const oldTime=V.currentTime;$('result').hidden=true;begin('正在准备旁人检测模型…');$('maskStatus').textContent='正在加载人物检测模型…';
- try{
-  await loadModel();if(canceled)throw Error('已取消');
-  const freq=8,ts=[];for(let t=0;t<D-.035;t+=1/freq)ts.push(t);if(!ts.length||D-.035-ts.at(-1)>.008)ts.push(Math.max(0,D-.035));
-  const fresh=[];
-  for(let i=0;i<ts.length;i++){
-   if(canceled)throw Error('已取消');await seek(ts[i]);const subject=at(raw,ts[i]);
-   const b=detectFrame(subject,true);fresh.push({t:ts[i],b});
-   $('maskStatus').textContent=`正在扫描旁人 ${Math.round((i+1)/ts.length*100)}% · 请保持前台`;setProgress((i+1)/ts.length,`旁人扫描 ${Math.round((i+1)/ts.length*100)}% · 主角轨迹保持不变`);if(i%3===0)await sleep(8);
-  }
-  if(!fresh.some(s=>s.b.length))throw Error('模型未检测到任何人物');
-  maskSamples=fresh;maskPrepared=true;$('maskOthers').checked=true;maskStatus();say('旁人扫描完成，主角轨迹未修改。请检查打码预览。');
- }catch(e){$('maskOthers').checked=false;say('旁人扫描未完成：'+(e.message||e)+'。可继续使用原追踪结果，或重试。');maskStatus();}
- finally{try{await seek(oldTime);}catch{}timeUI();sourceFrame();end();drawOutput();}
-}
-function maskBoxes(t){
- if(!maskPrepared||!maskSamples.length)return [];
- const i=DanceTracker.nearestIndex(maskSamples,t),a=maskSamples[i],j=t>=a.t?i+1:i-1,b=maskSamples[j],target=at(raw,t);
- if(!target||raw[DanceTracker.nearestIndex(raw,t)]?.uncertain)return [];
- const principal=(q,p)=>distance(q,p)<Math.max(.018,p.h*.19)&&Math.abs(Math.log(Math.max(.04,q.h)/Math.max(.04,p.h)))<.7;
- const left=a.b.filter(q=>!principal(q,at(raw,a.t)));if(!b)return left;
- const right=b.b.filter(q=>!principal(q,at(raw,b.t))),u=clamp((t-a.t)/(b.t-a.t),0,1),used=new Set();
- const out=left.map(q=>{let ranked=right.map((z,n)=>({z,n,c:distance(q,z)+.1*Math.abs(Math.log(Math.max(.04,q.h)/Math.max(.04,z.h)))})).filter(v=>!used.has(v.n)).sort((x,y)=>x.c-y.c);let m=ranked[0];if(!m||m.c>.13)return q;used.add(m.n);let o={};for(let k of ['x','y','w','h'])o[k]=lerp(q[k],m.z[k],u);return o;});
+function faceIOU(a,b){let x=Math.max(0,Math.min(a.x+a.w/2,b.x+b.w/2)-Math.max(a.x-a.w/2,b.x-b.w/2)),y=Math.max(0,Math.min(a.y+a.h/2,b.y+b.h/2)-Math.max(a.y-a.h/2,b.y-b.h/2));return x*y/Math.max(.00000001,a.w*a.h+b.w*b.h-x*y)}
+function detectFaces(crop,subject){
+ // Scan the visible crop plus a margin, using overlapping source-resolution tiles.
+ const l=clamp((crop.x-crop.w*.62)/W,0,1),r=clamp((crop.x+crop.w*.62)/W,0,1),top=clamp((crop.y-crop.h*.62)/H,0,1),bottom=clamp((crop.y+crop.h*.62)/H,0,1);
+ if(r<=l||bottom<=top)return [];
+ let out=[];function region(x,y,w,h){
+  const scale=Math.min(1,768/Math.max(w*W,h*H));faceCanvas.width=Math.max(2,Math.round(w*W*scale));faceCanvas.height=Math.max(2,Math.round(h*H*scale));fc.drawImage(V,x*W,y*H,w*W,h*H,0,0,faceCanvas.width,faceCanvas.height);
+  for(const d of faceModel.detect(faceCanvas).detections||[]){let q=d.boundingBox,score=d.categories?.[0]?.score??0;if(!q||score<.40)continue;let f={x:x+(q.originX+q.width/2)/faceCanvas.width*w,y:y+(q.originY+q.height/2)/faceCanvas.height*h,w:q.width/faceCanvas.width*w,h:q.height/faceCanvas.height*h,score};if(!Number.isFinite(f.x+f.y+f.w+f.h)||f.w<=0||f.h<=0||f.x<0||f.x>1||f.y<0||f.y>1)continue;let k=out.findIndex(z=>faceIOU(z,f)>.30||distance(z,f)<Math.min(z.h,f.h)*.38);if(k<0)out.push(f);else if(score>out[k].score)out[k]=f;}
+ }
+ region(l,top,r-l,bottom-top);
+ const side=clamp(subject.h*H*.92,180,Math.max(180,H*.55)),tw=Math.min(r-l,side/W),th=Math.min(bottom-top,side/H);
+ const nx=clamp(Math.ceil((r-l-tw)/Math.max(.0001,tw*.68))+1,1,5),ny=clamp(Math.ceil((bottom-top-th)/Math.max(.0001,th*.68))+1,1,4);
+ if(nx*ny>1)for(let j=0;j<ny;j++)for(let i=0;i<nx;i++)region(l+(nx===1?0:(r-l-tw)*i/(nx-1)),top+(ny===1?0:(bottom-top-th)*j/(ny-1)),tw,th);
  return out;
 }
+function makeFaceTracks(frames){
+ const tracks=[];let active=[];
+ for(const frame of frames){active=active.filter(tr=>frame.t-tr.at(-1).t<=.30);let pairs=[];
+  active.forEach((tr,i)=>frame.b.forEach((f,j)=>{let prev=tr.at(-1),dt=frame.t-prev.t,pre=tr.at(-2),pred={x:prev.x,y:prev.y};if(pre){let k=clamp(dt/Math.max(.001,prev.t-pre.t),0,1.5);pred.x+=(prev.x-pre.x)*k*.6;pred.y+=(prev.y-pre.y)*k*.6;}let size=Math.max(prev.h,f.h,.014),d=distance(pred,f),scale=Math.abs(Math.log(f.h/prev.h));if(d<Math.max(.024,size*1.7)&&scale<.85)pairs.push({i,j,c:d/size+.35*scale});}));
+  pairs.sort((a,b)=>a.c-b.c);let ui=new Set(),uj=new Set();for(const q of pairs){if(ui.has(q.i)||uj.has(q.j))continue;ui.add(q.i);uj.add(q.j);active[q.i].push({...frame.b[q.j],t:frame.t});}frame.b.forEach((f,j)=>{if(!uj.has(j)){let tr=[{...f,t:frame.t}];tracks.push(tr);active.push(tr);}});
+ }return tracks;
+}
+function maskStatus(msg){const el=$('maskStatus');if(!el)return;el.textContent=msg||(maskPrepared?`已扫描 ${maskSamples.length} 帧 · ${maskTracks.length} 条短时脸部轨迹。仅模糊检测到的旁人脸部；转身、遮挡、小脸可能漏检，分享前请检查。`:'追踪后可独立扫描旁人脸部；首次需联网下载脸部检测模型，不改变主角轨迹。');}
+async function scanMasks(){
+ if(busy||dirty||!raw.length)return;
+ const oldTime=V.currentTime;$('result').hidden=true;maskPrepared=false;maskSamples=[];maskTracks=[];begin('正在准备脸部检测模型…');maskStatus('正在加载脸部检测模型…');
+ try{await loadFaceModel();if(canceled)throw Error('已取消');const freq=10,ts=[];for(let t=0;t<D-.035;t+=1/freq)ts.push(t);if(!ts.length||D-.035-ts.at(-1)>.008)ts.push(Math.max(0,D-.035));const fresh=[];
+  for(let i=0;i<ts.length;i++){if(canceled)throw Error('已取消');await seek(ts[i]);fresh.push({t:ts[i],b:detectFaces(at(crops,ts[i]),at(raw,ts[i]))});let msg=`脸部扫描 ${Math.round((i+1)/ts.length*100)}% · 主角轨迹保持不变`;maskStatus(msg);setProgress((i+1)/ts.length,msg);if(i%3===0)await sleep(8);}
+  if(!fresh.some(s=>s.b.length))throw Error('没有检测到脸部');maskSamples=fresh;maskTracks=makeFaceTracks(fresh);maskPrepared=true;$('maskOthers').checked=true;maskStatus();say('脸部扫描完成，仅模糊旁人脸部。请检查预览。');
+ }catch(e){$('maskOthers').checked=false;say('脸部扫描未完成：'+(e.message||e)+'。可继续使用原追踪结果，或重试。');maskStatus();}finally{try{await seek(oldTime)}catch{}timeUI();sourceFrame();end();drawOutput();}
+}
+function protectFace(f,p){ // Conservative geometry, not biometric identification.
+ const dx=Math.abs(f.x-p.x),dy=f.y-p.y;
+ return dx<=Math.max(p.w*.65,p.h*H/W*.17)+f.w*.42&&dy>=-p.h*.67-f.h*.5&&dy<=p.h*.24+f.h*.5;
+}
+function maskBoxes(t){
+ if(!maskPrepared||!maskTracks.length)return [];const target=at(raw,t);if(!target||raw[DanceTracker.nearestIndex(raw,t)]?.uncertain)return [];
+ let out=[];for(const tr of maskTracks){if(t<tr[0].t-.075||t>tr.at(-1).t+.075)continue;let f=at(tr,t);if(f&&!protectFace(f,target))out.push(f);}return out;
+}
+function softenPixels(data,w,h,r){ // Separable box passes approximate Gaussian blur; works without Canvas.filter on Safari.
+ const temp=new Uint8ClampedArray(data.length);r=Math.max(1,Math.round(r));
+ const span=2*r+1;
+ for(let pass=0;pass<2;pass++){
+  for(let y=0;y<h;y++)for(let c=0;c<3;c++){let total=0;for(let k=-r;k<=r;k++)total+=data[(y*w+clamp(k,0,w-1))*4+c];for(let x=0;x<w;x++){temp[(y*w+x)*4+c]=total/span;total+=data[(y*w+clamp(x+r+1,0,w-1))*4+c]-data[(y*w+clamp(x-r,0,w-1))*4+c];}}
+  for(let x=0;x<w;x++)for(let c=0;c<3;c++){let total=0;for(let k=-r;k<=r;k++)total+=temp[(clamp(k,0,h-1)*w+x)*4+c];for(let y=0;y<h;y++){data[(y*w+x)*4+c]=total/span;total+=temp[(clamp(y+r+1,0,h-1)*w+x)*4+c]-temp[(clamp(y-r,0,h-1)*w+x)*4+c];}}
+ }
+}
 function blurOtherPeople(crop,t){
- if(!$('maskOthers').checked||!maskPrepared)return;
- const target=at(raw,t);if(!target||raw[DanceTracker.nearestIndex(raw,t)]?.uncertain)return;
- const main=boxToOutput(target,crop),guard=Math.max(5,main.dw*.20),mx=main.dx-guard,my=main.dy-guard,mw=main.dw+2*guard,mh=main.dh+2*guard;
- const strength=Number($('maskStrength').value)/100;
- for(let b of maskBoxes(t)){
-  let {dx,dy,dw,dh}=boxToOutput(b,crop),p=Math.max(5,Math.min(dw,dh)*.22),l=Math.max(0,Math.floor(dx-p)),top=Math.max(0,Math.floor(dy-p)),r=Math.min(O.width,Math.ceil(dx+dw+p)),bot=Math.min(O.height,Math.ceil(dy+dh+p));if(r-l<2||bot-top<2)continue;
-  let block=Math.max(5,Math.round((10+strength*28)*O.width/720));pixelCanvas.width=Math.max(1,Math.floor((r-l)/block));pixelCanvas.height=Math.max(1,Math.floor((bot-top)/block));pc.imageSmoothingEnabled=true;pc.drawImage(O,l,top,r-l,bot-top,0,0,pixelCanvas.width,pixelCanvas.height);
-  oc.save();oc.beginPath();oc.rect(l,top,r-l,bot-top);let il=Math.max(l,mx),ir=Math.min(r,mx+mw),it=Math.max(top,my),ib=Math.min(bot,my+mh);if(ir>il&&ib>it)oc.rect(il,it,ir-il,ib-it);oc.clip('evenodd');oc.imageSmoothingEnabled=false;oc.drawImage(pixelCanvas,0,0,pixelCanvas.width,pixelCanvas.height,l,top,r-l,bot-top);oc.restore();
+ if(!$('maskOthers').checked||!maskPrepared)return;const strength=Number($('maskStrength').value)/100;
+ for(const f of maskBoxes(t)){
+  const b=boxToOutput(f,crop),w=b.dw*1.48,h=b.dh*1.45,l=b.dx+b.dw/2-w/2,top=b.dy+b.dh/2-h/2;if(w<2||h<2||l>=O.width||top>=O.height||l+w<=0||top+h<=0)continue;
+  // Retain the complete ellipse at frame edges (transparent out-of-canvas pixels).
+  const scale=Math.min(1,48/Math.max(w,h));blurCanvas.width=Math.max(3,Math.round(w*scale));blurCanvas.height=Math.max(3,Math.round(h*scale));const bw=blurCanvas.width,bh=blurCanvas.height;
+  bc.imageSmoothingEnabled=true;bc.clearRect(0,0,bw,bh);bc.drawImage(O,-l*bw/w,-top*bh/h,O.width*bw/w,O.height*bh/h);
+  const im=bc.getImageData(0,0,bw,bh),radius=Math.max(1,Math.round(Math.min(bw,bh)*(.08+.20*strength)));softenPixels(im.data,bw,bh,radius);
+  for(let y=0;y<bh;y++)for(let x=0;x<bw;x++){const d=Math.hypot((x+.5-bw/2)/(bw/2),(y+.5-bh/2)/(bh/2)),a=clamp((1-d)/.24,0,1);im.data[(y*bw+x)*4+3]*=a*a*(3-2*a);}
+  bc.putImageData(im,0,0);oc.save();oc.imageSmoothingEnabled=true;oc.imageSmoothingQuality='high';oc.drawImage(blurCanvas,l,top,w,h);oc.restore();
  }
 }
 function drawOutput(){
@@ -350,7 +375,7 @@ $('file').addEventListener('change', async e => {
   outUrl = '';
   outFile = null;
   $('result').hidden = true;
-  anchors = []; boxes = []; raw = []; crops = []; samples = []; review=[];selected=[];aiReady=false;dirty=false;pendingPoints.clear();reviewCursor=-1;analysisFrequency=0;maskSamples=[];maskPrepared=false;$('maskOthers').checked=false;maskStatus();renderReview(); manual = false; W = H = D = 0;
+  anchors = []; boxes = []; raw = []; crops = []; samples = []; review=[];selected=[];aiReady=false;dirty=false;pendingPoints.clear();reviewCursor=-1;analysisFrequency=0;maskSamples=[];maskTracks=[];maskPrepared=false;$('maskOthers').checked=false;maskStatus();renderReview(); manual = false; W = H = D = 0;
   url = URL.createObjectURL(f);
   V.src = url;
   V.load();
@@ -489,8 +514,8 @@ function mimeType(audio) {
 $('export').onclick = async () => {
   if (busy || dirty || !crops.length) return;
   let remaining=review.filter(r=>!r.confirmed).length;if(remaining&&!confirm('仍有 '+remaining+' 段待预览确认。仍要导出吗？'))return;
-  if($('maskOthers').checked&&!maskPrepared){say('请先完成旁人扫描，或关闭打码。');return;}
-  if(maskPrepared&&$('maskOthers').checked&&!confirm('旁人打码为 AI 辅助，可能漏掉遮挡、重叠或身份不确定的人物。请检查成片后再分享。继续导出？'))return;
+  if($('maskOthers').checked&&!maskPrepared){say('请先完成脸部扫描，或关闭脸部模糊。');return;}
+  if(maskPrepared&&$('maskOthers').checked&&!confirm('旁人脸部模糊为 AI 辅助，可能漏掉转身、遮挡、小脸或身份不确定的人物。请检查成片后再分享。继续导出？'))return;
   if (!O.captureStream || !window.MediaRecorder) {
     say('此浏览器不支持视频录制，请用最新版 Safari 或 Chrome。');
     return;
@@ -550,7 +575,7 @@ $('export').onclick = async () => {
     $('resultVideo').src = outUrl;
     $('download').href = outUrl;
     $('download').download = outFile.name;
-    $('resultInfo').textContent = `${ext.toUpperCase()} · ${O.width}×${O.height} · ${(blob.size / 1048576).toFixed(1)} MB · ${maskPrepared&&$('maskOthers').checked ? '已应用辅助打码（可能漏码） · ' : ''}请试听检查原声`;
+    $('resultInfo').textContent = `${ext.toUpperCase()} · ${O.width}×${O.height} · ${(blob.size / 1048576).toFixed(1)} MB · ${maskPrepared&&$('maskOthers').checked ? '已应用脸部柔边模糊（可能漏码） · ' : ''}请试听检查原声`;
     $('result').hidden = false;
     say('导出完成。可分享或存储到相册。');
     $('result').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
