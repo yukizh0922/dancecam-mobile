@@ -13,7 +13,7 @@ const fmt = t => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(Math.f
 let url = '', outUrl = '', outFile = null;
 let model = null, modelPromise = null;
 let boxes = [], anchors = [], samples = [], raw = [], crops = [];
-let analysisFrequency=0, review=[], selected=[], aiReady=false;
+let analysisFrequency=0, review=[], selected=[], aiReady=false, dirty=false, reviewCursor=-1, jumping=false, pendingPoints=new Set();
 const pixelCanvas=document.createElement("canvas"), pc=pixelCanvas.getContext("2d");
 let busy = false, canceled = false, playing = '', manual = false;
 let ratio = '9:16', mode = 'follow', raf = 0, seekToken = 0;
@@ -33,13 +33,13 @@ function lockUI() {
   ['seek', 'detect', 'playOriginal', 'manual', 'clearAnchors', 'height', 'frequency', 'quality', 'audio', 'maskOthers', 'maskStrength','protect','reviewNext'].forEach(id => $(id).disabled = busy);
   ['space', 'smooth'].forEach(id => $(id).disabled = busy);
   document.querySelectorAll('.segments button').forEach(b => b.disabled = busy);
-  $('analyze').disabled = busy || !anchors.length;
+  $('analyze').disabled = busy || jumping || !anchors.length;
   $('manualTrack').disabled = busy || !anchors.length;
-  $('preview').disabled = busy || !crops.length;
-  $('export').disabled = busy || !crops.length;
+  $('preview').disabled = busy || dirty || !crops.length;
+  $('export').disabled = busy || dirty || !crops.length;
   $('cancel').hidden = !busy;
   $('progress').hidden = !busy;
-  $('reviewNext').disabled=busy||!review.length;
+  $('reviewNext').disabled=busy||jumping||!review.length; $('reviewPrev').disabled=busy||jumping||!review.length; $('applyCorrections').disabled=busy||jumping||!dirty||!anchors.length;
   $('maskOthers').disabled=busy||!aiReady; $('maskStrength').disabled=busy||!aiReady;
   $('reuseInfo').textContent=samples.length?'已缓存 '+samples.length+' 帧识别结果，纠偏后可快速重新追踪。':'';
 }
@@ -90,7 +90,7 @@ function sourceFrame() {
     sc.strokeRect(x * S.width, y * S.height, w * S.width, h * S.height);
     sc.fillStyle = sel ? '#c7b6ff' : '#fff';
     sc.font = 'bold 14px sans-serif';
-    sc.fillText(String(i + 1), x * S.width + 3, y * S.height + 15);
+    sc.fillText(String(i + 1), x * S.width + 3, y * S.height + 15);sc.beginPath();sc.arc((b.cx??b.x)*S.width,(b.cy??b.y)*S.height,Math.max(5,S.width*.012),0,Math.PI*2);sc.stroke();
   }
   if (a) {
     sc.strokeStyle = '#c7b6ff';
@@ -102,7 +102,7 @@ function sourceFrame() {
     sc.arc(a.b.x * S.width, a.b.y * S.height, 4, 0, 7);
     sc.fill();
   }
-  if (crops.length) {
+  if (crops.length&&!dirty) {
     const c = at(crops, V.currentTime);
     sc.strokeStyle = '#c7b6ff';
     sc.setLineDash([7, 5]);
@@ -116,7 +116,7 @@ function updateAnchors() {
   $('anchorList').replaceChildren();
   for (let a of anchors) {
     let b = document.createElement('button');
-    b.textContent = `${fmt(a.t)} ${a.manual ? '手动' : 'AI'} · ×`;
+    b.textContent = `${a.t.toFixed(2)}s ${a.manual ? '位置点' : 'AI身份点'} · ×`;
     b.title = '删除此关键帧';
     b.onclick = () => {
       if (busy) return;
@@ -129,22 +129,24 @@ function updateAnchors() {
   }
   lockUI();
 }
-function invalidate() {
-  raw = [];
-  crops = []; review=[]; selected=[]; aiReady=false; renderReview();
-  $('previewInfo').textContent = '锁定点有变化，请重新生成追踪轨迹。';
-  lockUI();
+function invalidate(reset=false) {
+  dirty=true; aiReady=false;
+  if(reset||!anchors.length){raw=[];crops=[];review=[];selected=[];reviewCursor=-1;dirty=false;pendingPoints.clear();}
+  $('result').hidden=true;
+  $('previewInfo').textContent = '锁定点有变化，请应用全部纠偏或重新追踪。';
+  renderReview();
 }
 function addAnchor(b, isManual) {
   let t = V.currentTime;
-  anchors = anchors.filter(a => Math.abs(a.t - t) > .13);
-  anchors.push({ t, b: { ...b }, manual: isManual });
+  const step=1/Math.max(8,analysisFrequency||8);
+  anchors = anchors.filter(a => Math.abs(a.t - t) > Math.min(.045,step*.4));
+  const anchor={t,b:{...b},manual:isManual,detected:isManual?null:boxes.slice()};anchors.push(anchor);if(review.length)pendingPoints.add(anchor);
   anchors.sort((a, b) => a.t - b.t);
   invalidate();
   updateAnchors();
   sourceFrame();
   $('sourceHint').textContent = '已锁定 · 可继续添加纠偏点';
-  say('已锁定目标。点击 AI 自动追踪，或仅用手动关键帧。');
+  say(review.length?'已记录纠偏点。可继续选择其他待检查段，最后一次应用全部纠偏。':'已锁定目标。点击 AI 自动追踪，或仅用手动关键帧。');
 }
 
 async function loadModel() {
@@ -198,14 +200,18 @@ function distance(a,b){return Math.hypot((a.x-b.x)*W/H,a.y-b.y)}
 function at(arr,t){return DanceTracker.at(arr,t)}
 function nearestSample(t){return samples.length?samples[DanceTracker.nearestIndex(samples,t)]:null}
 function associate(){return DanceTracker.associate(samples,anchors,W/H)}
+function reviewAnchors(r){return anchors.filter(a=>pendingPoints.has(a)&&a.t>=r.start-.075&&a.t<=r.end+.075);}
 function renderReview(){
   const box=$('reviewList');box.replaceChildren();$('reviewPanel').hidden=!review.length;
-  $('reviewSummary').textContent=review.length?`有 ${review.length} 段身份不确定。已采用保守构图，请优先检查。`:'';
-  review.forEach((r,i)=>{let b=document.createElement('button');b.className='reviewchip';b.textContent=`${fmt(r.start)}–${fmt(r.end)} · ${r.reason}`;b.onclick=()=>jumpReview(i);box.append(b)});lockUI();
+  const done=review.filter(r=>reviewAnchors(r).length).length;
+  $('reviewSummary').textContent=review.length?`共 ${review.length} 段 · 已加纠偏点 ${done} 段 · 其余 ${review.length-done} 段。${dirty?'待统一应用':'待检查'}`:'';
+  let r=review[reviewCursor];$('reviewCurrent').textContent=r?`第 ${reviewCursor+1}/${review.length} 段 · ${r.start.toFixed(2)}–${r.end.toFixed(2)}s${reviewAnchors(r).length?' · 已记录纠偏点':''}`:'点击下方时间段或下一段开始。';
+  review.forEach((r,i)=>{let b=document.createElement('button');let corrected=reviewAnchors(r).length>0;b.className='reviewchip'+(i===reviewCursor?' current':'')+(corrected?' corrected':'');b.textContent=`${i+1}. ${r.start.toFixed(2)}–${r.end.toFixed(2)}s · ${corrected?'已选点':r.reason}`;b.onclick=()=>jumpReview(i);box.append(b)});lockUI();
 }
-let reviewCursor=0;
-async function jumpReview(i){if(busy||!review.length)return;let r=review[i%review.length];stopPlay();try{await seek(r.t);timeUI();boxes=nearestSample(r.t)?.b||[];manual=false;sourceFrame();drawOutput();$('sourceHint').textContent='纠偏：点击画面中的本人';say('请重新选择主角，然后点击 AI 自动追踪；已分析画面可复用。');$('source').scrollIntoView({behavior:'smooth',block:'center'});}catch(e){say(e.message)}}
-$('reviewNext').onclick=()=>{let i=reviewCursor;reviewCursor=(reviewCursor+1)%Math.max(1,review.length);jumpReview(i)};
+async function jumpReview(i){if(busy||jumping||!review.length)return;reviewCursor=(i+review.length)%review.length;let r=review[reviewCursor];jumping=true;lockUI();stopPlay();try{await seek(r.t);timeUI();let sample=nearestSample(r.t);boxes=sample&&Math.abs(sample.t-V.currentTime)<.025?sample.b:[];manual=false;sourceFrame();if(!dirty)drawOutput();$('sourceHint').textContent=boxes.length?'纠偏：点击画面中的本人':'此帧没有检测框，可拖动进度条换一帧';say('选中自己后，可以继续下一段；最后一次应用全部纠偏。');$('source').scrollIntoView({behavior:'smooth',block:'nearest'});}catch(e){say(e.message)}finally{jumping=false;renderReview();}}
+$('reviewNext').onclick=()=>jumpReview(reviewCursor+1);
+$('reviewPrev').onclick=()=>jumpReview(reviewCursor<0?review.length-1:reviewCursor-1);
+$('applyCorrections').onclick=()=>analyze();
 function manualPoints() {
   let arr = anchors.map(a => ({ t: a.t, ...a.b }));
   return [{ ...arr[0], t: 0 }, ...arr, { ...arr.at(-1), t: D }].filter((a, i, r) => i === 0 || a.t > r[i - 1].t + .0001);
@@ -252,7 +258,7 @@ function blurOtherPeople(crop,t){
  }
 }
 function drawOutput(){
- if(!crops.length||V.readyState<2)return;let t=V.currentTime,c=at(crops,t);let l=c.x-c.w/2,top=c.y-c.h/2,sx0=Math.max(0,l),sy0=Math.max(0,top),sw=Math.min(W,l+c.w)-sx0,sh=Math.min(H,top+c.h)-sy0;
+ if(dirty||!crops.length||V.readyState<2)return;let t=V.currentTime,c=at(crops,t);let l=c.x-c.w/2,top=c.y-c.h/2,sx0=Math.max(0,l),sy0=Math.max(0,top),sw=Math.min(W,l+c.w)-sx0,sh=Math.min(H,top+c.h)-sy0;
  oc.fillStyle='#101116';oc.fillRect(0,0,O.width,O.height);oc.imageSmoothingEnabled=true;if(sw>0&&sh>0)oc.drawImage(V,sx0,sy0,sw,sh,(sx0-l)*O.width/c.w,(sy0-top)*O.height/c.h,sw*O.width/c.w,sh*O.height/c.h);blurOtherPeople(c,t);
 }
 async function analyze() {
@@ -263,15 +269,15 @@ async function analyze() {
     if (canceled) throw Error('已取消');
     let frequency=Number($('frequency').value);
     if(D>180&&!confirm('视频超过 3 分钟，分析与导出可能占用较多内存。继续？'))throw Error('已取消');
-    let ts=[];for(let t=0;t<D-.035;t+=1/frequency)ts.push(t);ts.push(Math.max(0,D-.035),...anchors.map(a=>a.t));ts.sort((a,b)=>a-b);ts=ts.filter((t,i,a)=>!i||t-a[i-1]>.012);
-    let cache=analysisFrequency===frequency?samples.slice():[],fresh=[];aiReady=false;raw=[];crops=[];review=[];selected=[];renderReview();
+    let ats=anchors.map(a=>clamp(a.t,0,Math.max(0,D-.035)));let ts=[];for(let t=0;t<D-.035;t+=1/frequency)if(!ats.some(a=>Math.abs(a-t)<.012))ts.push(t);ts.push(Math.max(0,D-.035),...ats);ts.sort((a,b)=>a-b);ts=ts.filter((t,i,a)=>!i||t-a[i-1]>.0001);
+    let cache=analysisFrequency===frequency?samples.slice():[],fresh=[];const previous={samples,analysisFrequency,raw,crops,review,selected,aiReady,dirty,reviewCursor};
     let reused=0;
     for(let i=0;i<ts.length;i++){if(canceled)throw Error('已取消');let t=ts[i],old=cache.length?cache[DanceTracker.nearestIndex(cache,t)]:null;
-      if(old&&Math.abs(old.t-t)<.012){fresh.push({t,b:old.b});reused++;}else{await seek(t);fresh.push({t,b:detectFrame()});}
+      let confirmed=anchors.find(a=>!a.manual&&a.detected?.length&&Math.abs(a.t-t)<.001);if(confirmed){fresh.push({t,b:confirmed.detected});reused++;}else if(old&&Math.abs(old.t-t)<.001){fresh.push({t,b:old.b});reused++;}else{await seek(t);fresh.push({t,b:detectFrame()});}
       setProgress((i+1)/ts.length*.85,`识别人物 ${Math.round((i+1)/ts.length*100)}% · ${fmt(t)} / ${fmt(D)} · 已复用 ${reused} 帧`);if(i%3===0)await sleep(10);
     }
     samples=fresh;analysisFrequency=frequency;setProgress(.88,'正在锁定主角、比较多条追踪路径…');await sleep(20);if(canceled)throw Error('已取消');
-    let res=associate();raw=res.points;review=res.review;selected=res.selected;aiReady=true;reviewCursor=0;boxes=[];setProgress(.96,'正在生成平滑运镜与安全构图…');await seek(0);computeCrops();renderReview();setProgress(1);
+    let res;try{res=associate()}catch(e){({samples,analysisFrequency,raw,crops,review,selected,aiReady,dirty,reviewCursor}=previous);throw e;}raw=res.points;review=res.review;selected=res.selected;aiReady=true;dirty=false;pendingPoints.clear();reviewCursor=-1;boxes=[];setProgress(.96,'正在生成平滑运镜与安全构图…');await seek(0);computeCrops();renderReview();setProgress(1);
     say(`分析完成 · ${samples.length} 帧 · ${review.length?review.length+' 段身份待检查，已使用保守镜头':'未检测到明显身份冲突（仍需预览）'}。`);
   } catch (e) {
     say(`${e.message || e}。可以使用手动关键帧。`);
@@ -309,7 +315,7 @@ $('file').addEventListener('change', async e => {
   outUrl = '';
   outFile = null;
   $('result').hidden = true;
-  anchors = []; boxes = []; raw = []; crops = []; samples = []; review=[];selected=[];aiReady=false;analysisFrequency=0;renderReview(); manual = false; W = H = D = 0;
+  anchors = []; boxes = []; raw = []; crops = []; samples = []; review=[];selected=[];aiReady=false;dirty=false;pendingPoints.clear();reviewCursor=-1;analysisFrequency=0;renderReview(); manual = false; W = H = D = 0;
   url = URL.createObjectURL(f);
   V.src = url;
   V.load();
@@ -344,26 +350,29 @@ $('file').addEventListener('change', async e => {
 });
 
 S.addEventListener('click', e => {
-  if (busy || !W) return;
+  if (busy || jumping || !W || V.seeking) return;
   stopPlay();
   let rect = S.getBoundingClientRect(), x = (e.clientX - rect.left) / rect.width, y = (e.clientY - rect.top) / rect.height;
   if (!manual && boxes.length) {
     let hits = boxes.filter(b => Math.abs(x - b.x) <= b.w / 2 && Math.abs(y - b.y) <= b.h / 2);
     let list = hits.length ? hits : boxes;
-    let best = list.reduce((a, b) => distance(b, { x, y }) < distance(a, { x, y }) ? b : a);
-    if (hits.length || distance(best, { x, y }) < .15) { addAnchor(best, false); return; }
+    const d=b=>Math.hypot(((b.cx??b.x)-x)*W/H,(b.cy??b.y)-y);
+    let best = list.reduce((a, b) => d(b)<d(a)?b:a);
+    if (hits.length || d(best)<.055) { addAnchor(best, false); return; }
+    say('未点中识别人物，请点击本人身体中心，或使用手动选点。');return;
   }
+  if(!manual&&review.length){say('当前帧没有识别框，请先点击 AI 识别此帧，或明确选择手动选点。');return;}
   let h = Number($('height').value) / 100;
   addAnchor({ x: clamp(x, 0, 1), y: clamp(y, 0, 1), h, w: Math.min(1, h * H / W * .48), hist: null }, true);
 });
 $('seek').addEventListener('input', () => {
-  if (busy) return;
+  if (busy || jumping) return;
   stopPlay();
   let tok = ++seekToken;
   V.currentTime = clamp(Number($('seek').value), 0, Math.max(0, D - .035));
   boxes = [];
   $('time').textContent = fmt(V.currentTime);
-  V.addEventListener('seeked', () => { if (tok === seekToken) { sourceFrame(); drawOutput(); } }, { once: true });
+  V.addEventListener('seeked', () => { if (tok === seekToken) { let q=nearestSample(V.currentTime); if(!manual&&q&&Math.abs(q.t-V.currentTime)<.012)boxes=q.b;sourceFrame(); drawOutput(); } }, { once: true });
 });
 V.addEventListener('seeked', () => { if (!busy) { sourceFrame(); drawOutput(); timeUI(); } });
 
@@ -372,10 +381,10 @@ $('manual').onclick = () => {
   manual = true; boxes = []; sourceFrame(); $('sourceHint').textContent = '手动：点击人物全身中心';
   say('手动选点已开启。拖动到不同时间点可添加多个关键帧。');
 };
-$('clearAnchors').onclick = () => { anchors = []; boxes = []; invalidate(); updateAnchors(); sourceFrame(); };
+$('clearAnchors').onclick = () => { anchors = []; boxes = []; invalidate(true); updateAnchors(); sourceFrame(); };
 $('analyze').onclick = analyze;
 $('manualTrack').onclick = () => {
-  raw = manualPoints(); aiReady=false;review=[];selected=[];renderReview();
+  raw = manualPoints(); aiReady=false;dirty=false;pendingPoints.clear();review=[];selected=[];reviewCursor=-1;renderReview();
   computeCrops();
   say($('maskOthers').checked ? '已生成手动关键帧轨迹。注意：旁人打码依赖 AI 识别，手动轨迹可能无法精确打码。' : '已生成手动关键帧轨迹（非 AI 自动追踪）。可通过添加关键帧修正。');
 };
@@ -442,7 +451,7 @@ function mimeType(audio) {
   return candidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
 }
 $('export').onclick = async () => {
-  if (busy || !crops.length) return;
+  if (busy || dirty || !crops.length) return;
   if(review.length&&!confirm('仍有 '+review.length+' 段身份待检查。建议先纠偏，仍要导出吗？'))return;
   if(aiReady&&$('maskOthers').checked&&!confirm('旁人打码为 AI 辅助，可能漏掉遮挡、重叠或身份不确定的人物。请检查成片后再分享。继续导出？'))return;
   if (!O.captureStream || !window.MediaRecorder) {

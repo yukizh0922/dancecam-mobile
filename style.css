@@ -2,3 +2,5 @@
 
 .sourcevideo{position:absolute;width:2px;height:2px;opacity:.01;pointer-events:none;}
 .reviewpanel{border:1px solid #87683e;background:#322b24;border-radius:13px;padding:12px;margin:14px 0}.reviewpanel h4{margin:0 0 6px;color:#ffd393}.reviewlist{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0;max-height:160px;overflow:auto}.reviewchip{color:#ffdda6;border:1px solid #856743;background:#45372a;border-radius:9px;padding:9px;font:inherit;font-size:12px;cursor:pointer}.reviewpanel .secondary{width:100%}
+
+.reviewchip.current{border-color:#ffd393;box-shadow:0 0 0 1px #ffd393}.reviewchip.corrected{border-color:#79ac99;color:#b9e5d2;background:#253d35}.reviewpanel .primary{width:100%}.reviewpanel .actions .secondary{width:auto}.reviewpanel .info{margin:7px 0}.reviewlist{max-height:220px}

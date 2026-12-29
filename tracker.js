@@ -1,4 +1,4 @@
-/* DanceCam 1.2: offline constrained path search, geometry and review helpers. */
+/* DanceCam 1.2.1: offline constrained path search, geometry and review helpers. */
 (function(root){'use strict';
 const clamp=(v,a,b)=>Math.min(b,Math.max(a,v)),mix=(a,b,t)=>a+(b-a)*t;
 const cx=b=>b.cx??b.x,cy=b=>b.cy??b.y,dist=(a,b,A)=>Math.hypot((cx(a)-cx(b))*A,cy(a)-cy(b));
@@ -10,23 +10,26 @@ function at(arr,t){if(!arr.length)return null;if(t<=arr[0].t)return arr[0];if(t>
 function nearestIndex(arr,t){let l=0,h=arr.length-1;while(h-l>1){let m=(l+h)>>1;if(arr[m].t<=t)l=m;else h=m;}return Math.abs(arr[l].t-t)<=Math.abs(arr[h].t-t)?l:h;}
 function associate(samples,anchors,A){
  if(!samples.length||!anchors.length)throw Error('没有可用的追踪数据');
- const as=anchors.map(a=>{let i=nearestIndex(samples,a.t),bs=samples[i].b;let ranked=bs.map((b,j)=>({b,j,c:dist(a.b,b,A)+(appearance(a.b,b)??0)*.35})).sort((x,y)=>x.c-y.c);let hit=ranked[0];if(hit&&dist(a.b,hit.b,A)<Math.max(.045,hit.b.h*.34))return {i,b:hit.b,id:hit.j,manual:a.manual};return {i,b:a.b,id:-1,manual:true};}).sort((a,b)=>a.i-b.i).filter((a,i,v)=>!i||a.i!==v[i-1].i);
- const refs=as.map(a=>a.b); const selected=Array(samples.length).fill(null), reasons=Array(samples.length).fill('');
- function costs(state,b,i){let last=state.last,dt=Math.max(.05,Math.abs(samples[i].t-samples[state.lastI].t));let scale=Math.max(.13,last.h,b.h);let pred={cx:cx(last)+state.vx*Math.min(dt,.45),cy:cy(last)+state.vy*Math.min(dt,.45)};let d=dist(last,b,A),pd=dist(pred,b,A);let ref=refDist(b,refs),pair=appearance(b,last);let lost=state.gap>0;
+ const as=anchors.map(a=>{let i=nearestIndex(samples,a.t),bs=samples[i].b;let ranked=bs.map((b,j)=>({b,j,c:dist(a.b,b,A)+(appearance(a.b,b)??0)*.35})).sort((x,y)=>x.c-y.c);let hit=ranked[0];if(!a.manual&&hit&&dist(a.b,hit.b,A)<Math.max(.035,hit.b.h*.24))return {i,b:hit.b,id:hit.j,manual:false};return {i,b:a.b,id:-1,manual:true};}).sort((a,b)=>a.i-b.i).filter((a,i,v)=>!i||a.i!==v[i-1].i);
+ const selected=Array(samples.length).fill(null), reasons=Array(samples.length).fill('');
+ function costs(state,b,i,refs){let last=state.last,dt=Math.max(.05,Math.abs(samples[i].t-samples[state.lastI].t));let scale=Math.max(.13,last.h,b.h);let pred={cx:cx(last)+state.vx*Math.min(dt,.45),cy:cy(last)+state.vy*Math.min(dt,.45)};let d=dist(last,b,A),pd=dist(pred,b,A);let ref=refDist(b,refs),pair=appearance(b,last);let lost=state.gap>0;
   // After loss, require actual appearance evidence; do not chase the nearest dancer indefinitely.
-  let gate=scale*(.48+Math.min(dt,1.2)*1.45)+.035;
-  if(d>gate||pd>gate*1.32|| (ref!=null&&ref>(lost?.49:.58)) || (lost&&dt>.65&&(ref==null||ref>.37)))return null;
+  let gate=scale*(.48+Math.min(dt,1.2)*1.55)+.035;
+  // A local, continuous match may survive a lighting or pose change. A lost
+  // target still requires a strong reference or a very short motion-consistent gap.
+  if(d>gate||pd>gate*1.38||(ref!=null&&ref>.79&&pd>scale*.20)||(lost&&dt>.65&&(ref==null||ref>.46)))return null;
   let sz=Math.abs(Math.log(Math.max(.06,b.h)/Math.max(.06,last.h)));
-  let c=.55*pd/scale+.20*d/scale+2.05*(ref??.24)+.55*(pair??.23)+.12*Math.min(sz,1.5)+(lost?.13:0);
+  let c=.72*pd/scale+.20*d/scale+1.05*(ref??.22)+.35*(pair??.22)+.10*Math.min(sz,1.5)+(lost?.10:0); 
   return {c,dt,ref,scale};
  }
  function run(start,endIndex,dir,forced){
+  const refs=[start.b,...(forced?[forced.b]:[])];if(!refs.some(b=>b.upper||b.lower||b.hist)){const nearest=as.filter(a=>!a.manual&&(a.b.upper||a.b.lower||a.b.hist)).sort((a,b)=>Math.abs(a.i-start.i)-Math.abs(b.i-start.i))[0];if(nearest)refs.push(nearest.b);}
   let beam=[{last:start.b,lastI:start.i,vx:0,vy:0,gap:0,c:0,node:{i:start.i,id:start.id,b:start.b,prev:null,reason:''}}];
   for(let i=start.i+dir;dir>0?i<=endIndex:i>=endIndex;i+=dir){let next=[],isEnd=forced&&i===endIndex,bs=samples[i].b;
-   for(let s of beam){let ranks=bs.map((b,j)=>({b,j,v:costs(s,b,i)})).filter(x=>x.v).sort((x,y)=>x.v.c-y.v.c);
-    if(!isEnd){let gap=s.gap+Math.abs(samples[i].t-samples[i-dir].t);next.push({...s,gap,c:s.c+.64+Math.min(.20,gap*.10),node:{i,id:-1,b:null,prev:s.node,reason:'未能确认身份'}});}
-    let choices=isEnd?[{b:forced.b,j:forced.id,v:costs(s,forced.b,i)}]:ranks.slice(0,5);
-    for(let z of choices){let v=z.v;if(!v&&!isEnd)continue;let dt=v?.dt??Math.max(.05,Math.abs(samples[i].t-samples[s.lastI].t));let gapDiff=ranks.filter(x=>x.j!==z.j)[0]?.v.c-(v?.c??0);let ambiguous=!isEnd&&Number.isFinite(gapDiff)&&gapDiff<.14&&ranks.length>1;let reason=isEnd?'':ambiguous?'多人身份相似':v?.ref!=null&&v.ref>.40?'外观变化较大':'';
+   for(let s of beam){let ranks=bs.map((b,j)=>({b,j,v:costs(s,b,i,refs)})).filter(x=>x.v).sort((x,y)=>x.v.c-y.v.c);
+    if(!isEnd){let gap=s.gap+Math.abs(samples[i].t-samples[i-dir].t);next.push({...s,gap,c:s.c+.98+Math.min(.25,gap*.14),node:{i,id:-1,b:null,prev:s.node,reason:'未能确认身份'}});}
+    let choices=isEnd?[{b:forced.b,j:forced.id,v:costs(s,forced.b,i,refs)}]:ranks.slice(0,5);
+    for(let z of choices){let v=z.v;if(!v&&!isEnd)continue;let dt=v?.dt??Math.max(.05,Math.abs(samples[i].t-samples[s.lastI].t));let rival=ranks.find(x=>x.j!==z.j&&dist(x.b,z.b,A)>Math.max(.025,z.b.h*.12));let gapDiff=rival?rival.v.c-(v?.c??0):Infinity;let ambiguous=!isEnd&&Math.abs(gapDiff)<.10&&v.c>.25;let reason=isEnd?'':ambiguous?'多人身份相似':v?.ref!=null&&v.ref>.63&&dist(z.b,s.last,A)>v.scale*.22?'外观及位置变化较大':'';
       let vx=clamp((cx(z.b)-cx(s.last))/dt,-1,1),vy=clamp((cy(z.b)-cy(s.last))/dt,-1,1);
       next.push({last:z.b,lastI:i,vx:mix(s.vx,vx,s.gap?.85:.55),vy:mix(s.vy,vy,s.gap?.85:.55),gap:0,c:s.c+(v?.c??(2.5+dist(s.last,z.b,A)*3))+(ambiguous?.10:0),node:{i,id:z.j,b:z.b,prev:s.node,reason}});
     }
@@ -40,13 +43,14 @@ function associate(samples,anchors,A){
  for(let j=0;j<as.length-1;j++)run(as[j],as[j+1].i,1,as[j+1]);
  if(as.at(-1).i<samples.length-1)run(as.at(-1),samples.length-1,1,null);
  for(let a of as){selected[a.i]={...a.b,id:a.id,t:samples[a.i].t};reasons[a.i]='';}
- // Do not use an ambiguous detection as a camera target. Review it instead.
+ // Only trust confirmed detections for fallback interpolation. A single
+ // ambiguous sample surrounded by stable matches does not reset identity.
  let good=selected.map((p,i)=>p&&!reasons[i]?p:null),points=[];let prev=-1;let nextGood=Array(samples.length);let n=-1;for(let i=samples.length-1;i>=0;i--){if(good[i])n=i;nextGood[i]=n;}
  for(let i=0;i<samples.length;i++){let t=samples[i].t;if(good[i]){prev=i;points.push({...good[i],uncertain:false});continue;}let k=nextGood[i],a=prev>=0?good[prev]:null,b=k>=0?good[k]:null;let p;
   if(a&&b&&b.t-a.t<=.85)p=interp(a,b,t);else if(a&&b&&b.t-t<.35)p=interp({...a,t:b.t-.35},b,t);else p={...(a||b||as[0].b),t};
   points.push({...p,t,id:-1,uncertain:true});if(!reasons[i])reasons[i]='未能确认身份';
  }
- let review=[];for(let i=0;i<reasons.length;){if(!reasons[i]){i++;continue;}let s=i;while(i+1<reasons.length&&reasons[i+1])i++;let e=i;review.push({start:samples[s].t,end:samples[e].t,t:samples[Math.floor((s+e)/2)].t,reason:reasons.slice(s,e+1).includes('多人身份相似')?'多人身份相似':'身份置信度不足'});i++;}
+ let review=[];for(let i=0;i<reasons.length;){if(!reasons[i]){i++;continue;}let s=i;while(i+1<reasons.length){if(reasons[i+1]){i++;continue;}let k=i+1;while(k<reasons.length&&!reasons[k])k++;if(k<reasons.length&&samples[k].t-samples[i].t<=.36){i=k;continue;}break;}let e=i;let uncertainIndices=[];for(let k=s;k<=e;k++)if(reasons[k])uncertainIndices.push(k);let target=uncertainIndices.reduce((best,k)=>samples[k].b.length>samples[best].b.length?k:best,uncertainIndices[Math.floor(uncertainIndices.length/2)]);review.push({start:samples[s].t,end:samples[e].t,t:samples[target].t,reason:reasons.slice(s,e+1).includes('多人身份相似')?'多人身份相似':'身份置信度不足'});i++;}
  return {points,review,misses:reasons.filter(Boolean).length,selected};
 }
 // Time-domain symmetric smoothing and look-ahead scale envelope. Crop may extend
